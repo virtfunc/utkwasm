@@ -1,0 +1,1014 @@
+diff --git a/pkg/compression/lzma.go b/pkg/compression/lzma.go
+index 9e6e09c..f8a1c32 100644
+--- a/pkg/compression/lzma.go
++++ b/pkg/compression/lzma.go
+@@ -25,6 +25,9 @@ func (c *LZMA) Name() string {
+ 
+ // Decode decodes a byte slice of LZMA data.
+ func (c *LZMA) Decode(encodedData []byte) ([]byte, error) {
++	if out, ok := jsLzmaDecode(encodedData, 0); ok {
++		return out, nil
++	}
+ 	r, err := lzma.NewReader(bytes.NewBuffer(encodedData))
+ 	if err != nil {
+ 		return nil, err
+@@ -34,6 +37,9 @@ func (c *LZMA) Decode(encodedData []byte) ([]byte, error) {
+ 
+ // Encode encodes a byte slice with LZMA.
+ func (c *LZMA) Encode(decodedData []byte) ([]byte, error) {
++	if out, ok := jsLzmaEncode(decodedData, compressionLevel); ok {
++		return out, nil
++	}
+ 	// These options are supported by the xz's LZMA command and EDK2's LZMA.
+ 	wc := lzma.WriterConfig{
+ 		SizeInHeader: true,
+diff --git a/pkg/compression/jslzma_js.go b/pkg/compression/jslzma_js.go
+new file mode 100644
+index 0000000..d4ecae8
+--- /dev/null
++++ b/pkg/compression/jslzma_js.go
+@@ -0,0 +1,51 @@
++//go:build js && wasm
++
++package compression
++
++// Optional JS-side LZMA delegation for js/wasm builds.
++//
++// Pure-Go LZMA runs ~3x slower inside js/wasm than natively (branchy integer
++// code with bounds checks). When the host page provides global
++// utkLzmaCompress/utkLzmaDecompress functions (backed by a liblzma compiled
++// to wasm, e.g. the lzma-wasm package), the compressors delegate to them and
++// fall back to the pure-Go implementation when they are unavailable or fail.
++//
++// Contract:
++//   utkLzmaCompress(data: Uint8Array, level: number) -> Uint8Array   (LZMA-alone, lc=3 lp=0 pb=2, size in header)
++//   utkLzmaDecompress(data: Uint8Array, expectedSize: number) -> Uint8Array
++
++import (
++	"syscall/js"
++)
++
++func jsLzmaEncode(data []byte, level int) ([]byte, bool) {
++	fn := js.Global().Get("utkLzmaCompress")
++	if fn.Type() != js.TypeFunction {
++		return nil, false
++	}
++	in := js.Global().Get("Uint8Array").New(len(data))
++	js.CopyBytesToJS(in, data)
++	out := fn.Invoke(in, level)
++	if out.Type() != js.TypeObject || out.Length() == 0 {
++		return nil, false
++	}
++	buf := make([]byte, out.Length())
++	js.CopyBytesToGo(buf, out)
++	return buf, true
++}
++
++func jsLzmaDecode(data []byte, expectedSize int) ([]byte, bool) {
++	fn := js.Global().Get("utkLzmaDecompress")
++	if fn.Type() != js.TypeFunction {
++		return nil, false
++	}
++	in := js.Global().Get("Uint8Array").New(len(data))
++	js.CopyBytesToJS(in, data)
++	out := fn.Invoke(in, expectedSize)
++	if out.Type() != js.TypeObject || out.Length() == 0 {
++		return nil, false
++	}
++	buf := make([]byte, out.Length())
++	js.CopyBytesToGo(buf, out)
++	return buf, true
++}
+diff --git a/pkg/compression/jslzma_stub.go b/pkg/compression/jslzma_stub.go
+new file mode 100644
+index 0000000..8993ebd
+--- /dev/null
++++ b/pkg/compression/jslzma_stub.go
+@@ -0,0 +1,10 @@
++//go:build !js
++
++package compression
++
++// Non-js builds never delegate to JS.
++
++func jsLzmaEncode(data []byte, level int) ([]byte, bool) { return nil, false }
++func jsLzmaDecode(data []byte, expectedSize int) ([]byte, bool) {
++	return nil, false
++}
+diff --git a/pkg/uefi/file.go b/pkg/uefi/file.go
+index bd0d48b..8b04278 100644
+--- a/pkg/uefi/file.go
++++ b/pkg/uefi/file.go
+@@ -56,7 +56,7 @@ var SupportedFiles = map[FVFileType]bool{
+ 	FVFileTypeDXECore:  true,
+ 	// TODO: Commenting out this line prevents PEI modules from being
+ 	// decompressed. This solves the problem of PEI being too big when recompressed.
+-	//FVFileTypePEIM:               true,
++	FVFileTypePEIM:               true,
+ 	FVFileTypeDriver:             true,
+ 	FVFileTypeCombinedPEIMDriver: true,
+ 	FVFileTypeApplication:        true,
+diff --git a/pkg/uefi/firmwarevolume.go b/pkg/uefi/firmwarevolume.go
+index d6ed046..0ce052c 100644
+--- a/pkg/uefi/firmwarevolume.go
++++ b/pkg/uefi/firmwarevolume.go
+@@ -158,8 +158,12 @@ func (fv *FirmwareVolume) InsertFile(alignedOffset uint64, fBuf []byte) error {
+ 	}
+ 
+ 	// add padding for alignment
+-	for i, num := uint64(0), alignedOffset-bufLen; i < num; i++ {
+-		fv.buf = append(fv.buf, Attributes.ErasePolarity)
++	if gap := alignedOffset - bufLen; gap > 0 {
++		pad := make([]byte, gap)
++		for i := range pad {
++			pad[i] = Attributes.ErasePolarity
++		}
++		fv.buf = append(fv.buf, pad...)
+ 	}
+ 
+ 	// Check size
+diff --git a/pkg/uefi/section.go b/pkg/uefi/section.go
+index e981bab..cae2d1a 100644
+--- a/pkg/uefi/section.go
++++ b/pkg/uefi/section.go
+@@ -211,6 +211,14 @@ type Section struct {
+ 
+ 	// Encapsulated firmware
+ 	Encapsulated []*TypedFirmware `json:",omitempty"`
++	origDecoded, origDecodedSrc []byte
++}
++
++func (s *Section) DecodedCache() (decoded, src []byte) {
++	if off := len(s.buf) - len(s.origDecodedSrc); len(s.origDecodedSrc) > 0 && len(s.origDecoded) > 0 && off >= 0 && &s.buf[off] == &s.origDecodedSrc[0] {
++		return s.origDecoded, s.origDecodedSrc
++	}
++	return nil, nil
+ }
+ 
+ // String returns the String value of the section if it makes sense,
+@@ -427,6 +435,8 @@ func NewSection(buf []byte, fileOrder int) (*Section, error) {
+ 					log.Errorf("%v", err)
+ 					typeSpec.Compression = "UNKNOWN"
+ 					encapBuf = []byte{}
++				} else {
++					s.origDecoded, s.origDecodedSrc = encapBuf, s.buf[typeSpec.DataOffset:]
+ 				}
+ 			} else {
+ 				typeSpec.Compression = "UNKNOWN"
+diff --git a/pkg/visitors/assemble.go b/pkg/visitors/assemble.go
+index 3ca15eb..e3268b5 100644
+--- a/pkg/visitors/assemble.go
++++ b/pkg/visitors/assemble.go
+@@ -58,6 +58,7 @@ func (v *Assemble) Visit(f uefi.Firmware) error {
+ 			// No children, buffer should already contain data.
+ 			return nil
+ 		}
++		shrinkFVPadFiles(f)
+ 		// We assume the buffer already contains the header. We repopulate the header from the buffer
+ 		// Construct the full buffer.
+ 		// The FV header is the only thing we've read in so far.
+@@ -204,6 +205,7 @@ func (v *Assemble) Visit(f uefi.Firmware) error {
+ 			fileData = f.NVarStore.Buf()
+ 			dLen = f.NVarStore.Length
+ 		} else {
++			fileData = allocSectionsBuf(f.Sections)
+ 			for _, s := range f.Sections {
+ 				// Align to 4 bytes and extend with 00s
+ 				// Why is it 00s? I don't know. Everything else has been extended with FFs
+@@ -291,7 +293,7 @@ func (v *Assemble) Visit(f uefi.Firmware) error {
+ 		}
+ 
+ 		// Construct the section data
+-		secData := []byte{}
++		secData := allocEncapBuf(f.Encapsulated)
+ 		dLen := uint64(0)
+ 		for _, es := range f.Encapsulated {
+ 			// Align to 4 bytes and extend with 00s
+@@ -314,7 +316,9 @@ func (v *Assemble) Visit(f uefi.Firmware) error {
+ 				if compressor == nil {
+ 					return fmt.Errorf("unknown guid defined from section %v, should not have encapsulated sections", f)
+ 				}
+-				if fBuf, err := compressor.Encode(secData); err == nil {
++				if orig, ok := reusableOriginalStream(f, ts, compressor, secData); ok {
++					f.SetBuf(orig)
++				} else if fBuf, err := compressor.Encode(secData); err == nil {
+ 					f.SetBuf(fBuf)
+ 				} else {
+ 					return err
+diff --git a/pkg/visitors/cli.go b/pkg/visitors/cli.go
+index 4246ba5..e5f1ead 100644
+--- a/pkg/visitors/cli.go
++++ b/pkg/visitors/cli.go
+@@ -55,6 +55,9 @@ func ParseCLI(args []string) ([]uefi.Visitor, error) {
+ 			return []uefi.Visitor{}, fmt.Errorf("too few arguments for command '%s', got %d, expected %d.\nSynopsis: %s",
+ 				cmd, len(args), o.numArgs, o.help)
+ 		}
++		for o.numArgs < cliMaxArgs[cmd] && o.numArgs < len(args) && visitorRegistry[args[o.numArgs]].createVisitor == nil {
++			o.numArgs++
++		}
+ 		visitor, err := o.createVisitor(args[:o.numArgs])
+ 		if err != nil {
+ 			return []uefi.Visitor{}, err
+diff --git a/pkg/visitors/extractpe32.go b/pkg/visitors/extractpe32.go
+new file mode 100644
+index 0000000..762c8d1
+--- /dev/null
++++ b/pkg/visitors/extractpe32.go
+@@ -0,0 +1,119 @@
++package visitors
++
++import (
++	"fmt"
++	"os"
++	"path/filepath"
++
++	"github.com/linuxboot/fiano/pkg/guid"
++	"github.com/linuxboot/fiano/pkg/uefi"
++)
++
++type ExtractPE32 struct {
++	Predicate    FindPredicate    // files to extract images from
++	SectionType  uefi.SectionType // PE32, PIC or TE; zero value selects all of them
++	Path         string           // optional directory to write the images to
++	Images       []*ExtractedImage
++	MatchedFiles int // number of files which matched the Predicate
++	currentFile  *uefi.File
++}
++
++type ExtractedImage struct {
++	File    *uefi.File       // firmware file the image was extracted from
++	Section *uefi.Section    // section the image was extracted from
++	GUID    guid.GUID        // GUID of the file
++	Type    uefi.SectionType // PE32, PIC or TE
++	Data    []byte           // image data, without the section header
++}
++
++func (v *ExtractPE32) Run(f uefi.Firmware) error {
++	find := Find{Predicate: v.Predicate}
++	if err := find.Run(f); err != nil {
++		return err
++	}
++	v.MatchedFiles = len(find.Matches)
++	for _, m := range find.Matches {
++		if err := m.Apply(v); err != nil {
++			return err
++		}
++	}
++	return v.writeImages()
++}
++
++func (v *ExtractPE32) Visit(f uefi.Firmware) error {
++	switch f := f.(type) {
++	case *uefi.File:
++		old := v.currentFile
++		v.currentFile = f
++		err := f.ApplyChildren(v)
++		v.currentFile = old
++		return err
++	case *uefi.Section:
++		if v.currentFile != nil && wantedImageSection(v.SectionType, f.Header.Type) {
++			data, err := sectionImageData(f)
++			if err != nil {
++				return err
++			}
++			v.Images = append(v.Images, &ExtractedImage{
++				File:    v.currentFile,
++				Section: f,
++				GUID:    v.currentFile.Header.GUID,
++				Type:    f.Header.Type,
++				Data:    data,
++			})
++		}
++		return f.ApplyChildren(v)
++	default:
++		return f.ApplyChildren(v)
++	}
++}
++
++func (v *ExtractPE32) writeImages() error {
++	if v.Path == "" || len(v.Images) == 0 {
++		return nil
++	}
++	if err := os.MkdirAll(v.Path, 0755); err != nil {
++		return err
++	}
++	counters := map[string]int{}
++	for _, image := range v.Images {
++		stem := image.GUID.String()
++		ext := ".efi"
++		if image.Type == uefi.SectionTypeTE {
++			ext = ".te"
++		}
++		counters[stem]++
++		filename := stem + ext
++		if counters[stem] > 1 {
++			filename = fmt.Sprintf("%s_%d%s", stem, counters[stem], ext)
++		}
++		if err := os.WriteFile(filepath.Join(v.Path, filename), image.Data, 0666); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++func wantedImageSection(want, t uefi.SectionType) bool {
++	switch want {
++	case uefi.SectionTypePE32, uefi.SectionTypePIC, uefi.SectionTypeTE:
++		return want == t
++	case uefi.SectionTypeAll:
++		return t == uefi.SectionTypePE32 || t == uefi.SectionTypePIC || t == uefi.SectionTypeTE
++	}
++	return false
++}
++
++func sectionImageData(s *uefi.Section) ([]byte, error) {
++	headerLen := uint64(uefi.SectionMinLength)
++	if s.Header.Size == [3]uint8{0xFF, 0xFF, 0xFF} {
++		headerLen = uefi.SectionExtMinLength
++	}
++	buf := s.Buf()
++	if uint64(len(buf)) < headerLen {
++		return nil, fmt.Errorf("section of type %v is too short to contain a section header", s.Header.Type)
++	}
++	data := make([]byte, uint64(len(buf))-headerLen)
++	copy(data, buf[headerLen:])
++	return data, nil
++}
+diff --git a/pkg/visitors/findpattern.go b/pkg/visitors/findpattern.go
+new file mode 100644
+index 0000000..0531f88
+--- /dev/null
++++ b/pkg/visitors/findpattern.go
+@@ -0,0 +1,63 @@
++package visitors
++
++import (
++	"fmt"
++	"io"
++	"os"
++
++	"github.com/linuxboot/fiano/pkg/guid"
++	"github.com/linuxboot/fiano/pkg/uefi"
++)
++
++type FindPattern struct {
++	Predicate FindPredicate // files to search
++	Pattern   string        // hex pattern with optional '.' wildcards
++	W         io.Writer     // optional writer the matches are printed to
++	Matches   []PatternMatch
++}
++
++type PatternMatch struct {
++	GUID   guid.GUID        // GUID of the file the pattern was found in
++	Type   uefi.SectionType // type of the section the pattern was found in
++	Offset uint64           // offset within the image data, relative to the image without the section header
++}
++
++func (v *FindPattern) Run(f uefi.Firmware) error {
++	pattern, err := compileHexPattern(v.Pattern)
++	if err != nil {
++		return err
++	}
++	extract := &ExtractPE32{Predicate: v.Predicate}
++	if err := extract.Run(f); err != nil {
++		return err
++	}
++	for _, image := range extract.Images {
++		for _, off := range pattern.findAll(image.Data) {
++			v.Matches = append(v.Matches, PatternMatch{GUID: image.GUID, Type: image.Type, Offset: uint64(off)})
++		}
++	}
++	if v.W != nil {
++		for _, m := range v.Matches {
++			if _, err := fmt.Fprintf(v.W, "%v %v %#x\n", m.GUID, m.Type, m.Offset); err != nil {
++				return err
++			}
++		}
++	}
++	return nil
++}
++
++func (v *FindPattern) Visit(f uefi.Firmware) error { return nil }
++
++func init() {
++	RegisterCLI("find_pattern", "find all occurrences of a hex pattern (with '.' wildcards) in the PE32/TE sections of the files with the given GUID", 2, func(args []string) (uefi.Visitor, error) {
++		g, err := guid.Parse(args[0])
++		if err != nil {
++			return nil, err
++		}
++		return &FindPattern{
++			Predicate: FindFileGUIDPredicate(*g),
++			Pattern:   args[1],
++			W:         os.Stdout,
++		}, nil
++	})
++}
+diff --git a/pkg/visitors/hexpattern.go b/pkg/visitors/hexpattern.go
+new file mode 100644
+index 0000000..70754a1
+--- /dev/null
++++ b/pkg/visitors/hexpattern.go
+@@ -0,0 +1,134 @@
++package visitors
++
++import (
++	"bytes"
++	"errors"
++	"fmt"
++)
++
++type hexPattern struct {
++	value []byte // pattern bytes with all wildcard bits cleared
++	mask  []byte // bit set for every pattern bit that is not a wildcard
++}
++
++func compileHexPattern(s string) (*hexPattern, error) {
++	if len(s) == 0 {
++		return nil, errors.New("pattern is empty")
++	}
++	if len(s)%2 != 0 {
++		return nil, fmt.Errorf("pattern %q has odd length, patterns must have two symbols per byte", s)
++	}
++	p := &hexPattern{value: make([]byte, len(s)/2), mask: make([]byte, len(s)/2)}
++	for i := 0; i < len(s); i += 2 {
++		hi, hiMask, err := hexSymbol(s[i])
++		if err != nil {
++			return nil, fmt.Errorf("pattern %q: %w", s, err)
++		}
++		lo, loMask, err := hexSymbol(s[i+1])
++		if err != nil {
++			return nil, fmt.Errorf("pattern %q: %w", s, err)
++		}
++		p.value[i/2] = hi<<4 | lo
++		p.mask[i/2] = hiMask<<4 | loMask
++	}
++	return p, nil
++}
++
++func hexSymbol(c byte) (value, mask byte, err error) {
++	switch {
++	case c == '.':
++		return 0, 0, nil
++	case '0' <= c && c <= '9':
++		return c - '0', 0xF, nil
++	case 'a' <= c && c <= 'f':
++		return c - 'a' + 10, 0xF, nil
++	case 'A' <= c && c <= 'F':
++		return c - 'A' + 10, 0xF, nil
++	}
++	return 0, 0, fmt.Errorf("invalid symbol %q, expected a hex digit or '.'", string(rune(c)))
++}
++
++func (p *hexPattern) Len() int { return len(p.value) }
++
++func (p *hexPattern) findAll(data []byte) []int {
++	n := len(p.value)
++	if n == 0 || n > len(data) {
++		return nil
++	}
++	// Find an anchor: a pattern byte that is fully specified. Scanning for
++	// it with bytes.IndexByte lets the runtime use its optimized search
++	// (SIMD on amd64; a tight loop elsewhere) instead of re-checking the
++	// whole masked pattern at every position.
++	anchor := -1
++	for i, m := range p.mask {
++		if m == 0xFF {
++			anchor = i
++			break
++		}
++	}
++	var offsets []int
++	if anchor < 0 {
++		// No fully specified byte: fall back to the naive scan (also
++		// preserves the match-everywhere behaviour of all-wildcard patterns).
++		for off := 0; off+n <= len(data); {
++			if matchAt(p, data, off) {
++				offsets = append(offsets, off)
++				off += n
++			} else {
++				off++
++			}
++		}
++		return offsets
++	}
++	// Candidates can only start where data[start+anchor] == value[anchor].
++	win := data[:len(data)-n+1]
++	for pos := 0; pos < len(win); {
++		rel := bytes.IndexByte(win[pos:], p.value[anchor])
++		if rel < 0 {
++			break
++		}
++		candAnchor := pos + rel
++		start := candAnchor - anchor
++		pos = candAnchor + 1
++		if start < 0 {
++			continue
++		}
++		if matchAt(p, data, start) {
++			offsets = append(offsets, start)
++			// Skip past the match, matching the non-overlapping behaviour
++			// of the naive scan.
++			if next := start + n; next > pos {
++				pos = next
++			}
++		}
++	}
++	return offsets
++}
++
++// matchAt reports whether the pattern matches data at offset off.
++func matchAt(p *hexPattern, data []byte, off int) bool {
++	for i, mask := range p.mask {
++		if data[off+i]&mask != p.value[i] {
++			return false
++		}
++	}
++	return true
++}
++
++func patternSpan(data []byte, off uint64, n int) error {
++	remain := uint64(len(data)) - min(off, uint64(len(data)))
++	if uint64(n) > remain {
++		return fmt.Errorf("unable to apply pattern at offset %#x: only %d of the %d pattern bytes fit", off, remain, n)
++	}
++	return nil
++}
++
++func (p *hexPattern) applyAt(data []byte, off uint64) error {
++	if err := patternSpan(data, off, p.Len()); err != nil {
++		return err
++	}
++	for i, mask := range p.mask {
++		data[off+uint64(i)] = data[off+uint64(i)]&^mask | p.value[i]&mask
++	}
++	return nil
++}
+diff --git a/pkg/visitors/patch.go b/pkg/visitors/patch.go
+new file mode 100644
+index 0000000..d573ef6
+--- /dev/null
++++ b/pkg/visitors/patch.go
+@@ -0,0 +1,462 @@
++package visitors
++
++import (
++	"bufio"
++	"bytes"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"strconv"
++	"strings"
++
++	"github.com/linuxboot/fiano/pkg/compression"
++	"github.com/linuxboot/fiano/pkg/guid"
++	"github.com/linuxboot/fiano/pkg/uefi"
++)
++
++const patchFileName = "patches.txt" // read when the patch command is used without arguments
++
++type PatchType byte
++
++const (
++	PatchTypePattern PatchType = 'P' // replace every occurrence of a find pattern
++	PatchTypeOffset  PatchType = 'O' // replace at a fixed hex offset
++)
++
++type PatchRule struct {
++	GUID        guid.GUID        // firmware file to patch
++	SectionType uefi.SectionType // PE32 or TE
++	Type        PatchType        // 'P' (pattern) or 'O' (offset)
++	Find        *hexPattern      // find pattern (PatchTypePattern)
++	RawFind     string           // find pattern as written in the patch string
++	Offset      uint64           // offset within the image data (PatchTypeOffset)
++	Replace     *hexPattern      // replacement pattern, '.' keeps the original nibble
++}
++
++// ParsePatchString parses "FileGuid SectionType PatchType:FindPatternOrOffset:ReplacePattern".
++func ParsePatchString(s string) (*PatchRule, error) {
++	fields := strings.Fields(s)
++	if len(fields) != 3 {
++		return nil, fmt.Errorf("patch string must consist of 3 fields: FileGuid SectionType PatchType:FindPatternOrOffset:ReplacePattern, got %d", len(fields))
++	}
++	g, err := guid.Parse(fields[0])
++	if err != nil {
++		return nil, err
++	}
++	sectionType, err := strconv.ParseUint(fields[1], 16, 8)
++	if err != nil {
++		return nil, fmt.Errorf("unable to parse section type %q: %w", fields[1], err)
++	}
++	if uefi.SectionType(sectionType) != uefi.SectionTypePE32 && uefi.SectionType(sectionType) != uefi.SectionTypeTE {
++		return nil, fmt.Errorf("unsupported section type %#x, only PE32 (10) and TE (12) sections can be patched", sectionType)
++	}
++	patchType, findParam, replaceParam, err := parsePatchSpec(fields[2])
++	if err != nil {
++		return nil, err
++	}
++	replace, err := compileHexPattern(replaceParam)
++	if err != nil {
++		return nil, fmt.Errorf("invalid replacement pattern: %w", err)
++	}
++	patch := &PatchRule{
++		GUID:        *g,
++		SectionType: uefi.SectionType(sectionType),
++		Type:        patchType,
++		RawFind:     findParam,
++		Replace:     replace,
++	}
++	switch patchType {
++	case PatchTypePattern:
++		find, err := compileHexPattern(findParam)
++		if err != nil {
++			return nil, fmt.Errorf("invalid find pattern: %w", err)
++		}
++		if find.Len() != replace.Len() {
++			return nil, fmt.Errorf("find pattern %q and replacement pattern %q have different lengths (%d and %d bytes), they must match for a pattern patch",
++				findParam, replaceParam, find.Len(), replace.Len())
++		}
++		patch.Find = find
++	case PatchTypeOffset:
++		patch.Offset, err = parsePatchOffset(findParam)
++		if err != nil {
++			return nil, err
++		}
++	}
++	return patch, nil
++}
++
++// ParsePatchFile parses one patch string per line; blank lines and '#' comments are skipped.
++func ParsePatchFile(r io.Reader) ([]*PatchRule, error) {
++	var patches []*PatchRule
++	scanner := bufio.NewScanner(r)
++	line := 0
++	for scanner.Scan() {
++		line++
++		s := strings.TrimSpace(scanner.Text())
++		if s == "" || strings.HasPrefix(s, "#") {
++			continue
++		}
++		patch, err := ParsePatchString(s)
++		if err != nil {
++			return nil, fmt.Errorf("line %d: %w", line, err)
++		}
++		patches = append(patches, patch)
++	}
++	if err := scanner.Err(); err != nil {
++		return nil, err
++	}
++	if len(patches) == 0 {
++		return nil, errors.New("no patches found")
++	}
++	return patches, nil
++}
++
++func parsePatchSpec(s string) (PatchType, string, string, error) {
++	parts := strings.Split(s, ":")
++	if len(parts) != 3 {
++		return 0, "", "", fmt.Errorf("patch specification %q must consist of 3 colon separated parts: PatchType:FindPatternOrOffset:ReplacePattern", s)
++	}
++	var patchType PatchType
++	switch parts[0] {
++	case "P":
++		patchType = PatchTypePattern
++	case "O":
++		patchType = PatchTypeOffset
++	default:
++		return 0, "", "", fmt.Errorf("unknown patch type %q, must be 'P' (pattern) or 'O' (offset)", parts[0])
++	}
++	if parts[1] == "" || parts[2] == "" {
++		return 0, "", "", fmt.Errorf("patch specification %q contains an empty parameter", s)
++	}
++	return patchType, parts[1], parts[2], nil
++}
++
++func parsePatchOffset(s string) (uint64, error) {
++	offset, err := strconv.ParseUint(strings.TrimPrefix(strings.TrimPrefix(s, "0x"), "0X"), 16, 64)
++	if err != nil {
++		return 0, fmt.Errorf("unable to parse offset %q: %w", s, err)
++	}
++	return offset, nil
++}
++
++type Patch struct {
++	PatchString string       // single patch string, used when Patches is nil
++	Patches     []*PatchRule // list of patches applied in order, takes precedence over PatchString
++	Lenient     bool         // skip patches which do not apply instead of failing
++	W           io.Writer    // a line is printed here for every applied patch
++	Patched     []PatchedSection
++	Skipped     []SkippedPatch
++}
++
++type PatchedSection struct {
++	GUID    guid.GUID        // GUID of the patched firmware file
++	Type    uefi.SectionType // type of the patched section
++	Offsets []uint64         // offsets within the image data
++}
++
++type SkippedPatch struct {
++	Patch *PatchRule // the skipped patch
++	Err   error      // why it was skipped
++}
++
++func (v *Patch) Run(f uefi.Firmware) error {
++	patches := v.Patches
++	if patches == nil {
++		if v.PatchString == "" {
++			return errors.New("no patch string given")
++		}
++		patch, err := ParsePatchString(v.PatchString)
++		if err != nil {
++			return err
++		}
++		patches = []*PatchRule{patch}
++	}
++	for _, patch := range patches {
++		if err := v.applyPatch(f, patch); err != nil {
++			var na *notApplicableError
++			if v.Lenient && errors.As(err, &na) {
++				v.Skipped = append(v.Skipped, SkippedPatch{Patch: patch, Err: err})
++				continue
++			}
++			return err
++		}
++	}
++	return nil
++}
++
++func (v *Patch) Visit(f uefi.Firmware) error { return nil }
++
++type notApplicableError struct{ err error }
++
++func notApplicable(err error) error { return &notApplicableError{err: err} }
++
++func (e *notApplicableError) Error() string { return e.err.Error() }
++func (e *notApplicableError) Unwrap() error { return e.err }
++
++func (v *Patch) applyPatch(f uefi.Firmware, patch *PatchRule) error {
++	extract := &ExtractPE32{
++		Predicate:   FindFileGUIDPredicate(patch.GUID),
++		SectionType: patch.SectionType,
++	}
++	if err := extract.Run(f); err != nil {
++		return err
++	}
++	if len(extract.Images) == 0 {
++		switch extract.MatchedFiles {
++		case 0:
++			return notApplicable(fmt.Errorf("no files with GUID %v found in the image", patch.GUID))
++		default:
++			return notApplicable(fmt.Errorf("none of the %d files with GUID %v contain a %v section", extract.MatchedFiles, patch.GUID, patch.SectionType))
++		}
++	}
++	for _, image := range extract.Images {
++		occurrences, err := patchImage(patch, image)
++		if err != nil {
++			if errors.Is(err, errPatternNotFound) {
++				if hints := patternHints(f, patch); len(hints) > 0 {
++					err = fmt.Errorf("%w; the pattern occurs in other files: %s", err, strings.Join(hints, ", "))
++				}
++			}
++			return err
++		}
++		name := uiName(image.File)
++		if name == "" {
++			name = image.GUID.String()
++		}
++		var offsets []uint64
++		for _, o := range occurrences {
++			if v.W != nil {
++				if _, err := fmt.Fprintf(v.W, "patch: replaced %d bytes at offset %Xh in %s %X -> %X\n", len(o.Old), o.Offset, name, o.Old, o.New); err != nil {
++					return err
++				}
++			}
++			offsets = append(offsets, o.Offset)
++		}
++		v.Patched = append(v.Patched, PatchedSection{GUID: image.GUID, Type: image.Type, Offsets: offsets})
++	}
++	return nil
++}
++
++var errPatternNotFound = errors.New("pattern not found")
++
++func patternHints(f uefi.Firmware, patch *PatchRule) []string {
++	if patch.Type != PatchTypePattern {
++		return nil
++	}
++	find := &FindPattern{
++		Predicate: func(f uefi.Firmware) bool { _, ok := f.(*uefi.File); return ok },
++		Pattern:   patch.RawFind,
++	}
++	if err := find.Run(f); err != nil {
++		return nil
++	}
++	var hints []string
++	for _, m := range find.Matches {
++		hints = append(hints, fmt.Sprintf("%v %v %#x", m.GUID, m.Type, m.Offset))
++		if len(hints) == 3 {
++			if extra := len(find.Matches) - len(hints); extra > 0 {
++				hints = append(hints, fmt.Sprintf("and %d more", extra))
++			}
++			break
++		}
++	}
++	return hints
++}
++
++type patchedOccurrence struct {
++	Offset uint64 // offset within the image data
++	Old    []byte // image data at the offset before the patch
++	New    []byte // image data at the offset after the patch
++}
++
++func patchImage(patch *PatchRule, image *ExtractedImage) ([]patchedOccurrence, error) {
++	if err := validateImageSignature(image.Type, image.Data); err != nil {
++		return nil, notApplicable(fmt.Errorf("file %v: %w", image.GUID, err))
++	}
++	var offsets []uint64
++	switch patch.Type {
++	case PatchTypePattern:
++		for _, off := range patch.Find.findAll(image.Data) {
++			offsets = append(offsets, uint64(off))
++		}
++		if len(offsets) == 0 {
++			return nil, notApplicable(fmt.Errorf("file %v: %w in %v section", image.GUID, errPatternNotFound, image.Type))
++		}
++	case PatchTypeOffset:
++		offsets = []uint64{patch.Offset}
++	}
++	n := patch.Replace.Len()
++	var occurrences []patchedOccurrence
++	for _, off := range offsets {
++		if err := patternSpan(image.Data, off, n); err != nil {
++			return nil, notApplicable(fmt.Errorf("file %v: %w", image.GUID, err))
++		}
++		old := append([]byte(nil), image.Data[off:off+uint64(n)]...)
++		if err := patch.Replace.applyAt(image.Data, off); err != nil {
++			return nil, notApplicable(fmt.Errorf("file %v: %w", image.GUID, err))
++		}
++		occurrences = append(occurrences, patchedOccurrence{
++			Offset: off,
++			Old:    old,
++			New:    append([]byte(nil), image.Data[off:off+uint64(n)]...),
++		})
++	}
++	if err := replaceExecSectionData(image.Section, image.Data); err != nil {
++		return nil, fmt.Errorf("file %v: %w", image.GUID, err)
++	}
++	return occurrences, nil
++}
++
++func uiName(f *uefi.File) string {
++	for _, s := range f.Sections {
++		if s.Header.Type == uefi.SectionTypeUserInterface {
++			return s.Name
++		}
++	}
++	return ""
++}
++
++func validateImageSignature(t uefi.SectionType, data []byte) error {
++	want := "MZ"
++	if t == uefi.SectionTypeTE {
++		want = "VZ"
++	}
++	if !bytes.HasPrefix(data, []byte(want)) {
++		return fmt.Errorf("extracted %v image does not start with the expected %q signature", t, want)
++	}
++	return nil
++}
++
++func init() {
++	RegisterCLIRange("patch", `patch the PE32/TE image of a file with a UEFIPatch style patch string "FileGuid SectionType PatchType:FindPatternOrOffset:ReplacePattern" (SectionType: PE32=10, TE=12; PatchType: P=pattern, O=offset); a line is printed for every applied patch; without an argument the patches are read from patches.txt in the current directory, one patch per line with '#' comments, and patches which do not apply are silently skipped`, 0, 1, func(args []string) (uefi.Visitor, error) {
++		if len(args) == 0 {
++			data, err := os.ReadFile(patchFileName)
++			if err != nil {
++				return nil, err
++			}
++			patches, err := ParsePatchFile(bytes.NewReader(data))
++			if err != nil {
++				return nil, fmt.Errorf("%s: %w", patchFileName, err)
++			}
++			return &Patch{Patches: patches, Lenient: true, W: os.Stdout}, nil
++		}
++		return &Patch{PatchString: args[0], W: os.Stdout}, nil
++	})
++}
++
++func replaceExecSectionData(s *uefi.Section, data []byte) error {
++	s.SetBuf(data)
++	s.Encapsulated = nil
++	return s.GenSecHeader()
++}
++
++var cliMaxArgs = map[string]int{}
++
++func RegisterCLIRange(name string, help string, minArgs int, maxArgs int, createVisitor func([]string) (uefi.Visitor, error)) {
++	RegisterCLI(name, help, minArgs, createVisitor)
++	cliMaxArgs[name] = maxArgs
++}
++
++func shrinkFVPadFiles(f *uefi.FirmwareVolume) {
++	if !f.Resizable && fvLayoutEnd(f) > f.Length {
++		shrinkPadFiles(f, fvLayoutEnd(f)-f.Length+f.FreeSpace)
++		for i := 0; i <= len(f.Files); i++ {
++			end := fvLayoutEnd(f)
++			if end <= f.Length {
++				break
++			}
++			need := end - f.Length
++			if shrinkPadFiles(f, need) < need || fvLayoutEnd(f) >= end {
++				break
++			}
++		}
++	}
++}
++
++func fileLayoutOffset(file *uefi.File, fileOffset uint64) (alignedOffset, insertOffset uint64) {
++	alignedOffset = uefi.Align8(fileOffset)
++	insertOffset = alignedOffset
++	if alignBase := file.Header.Attributes.GetAlignment(); alignBase != 1 {
++		hl := file.HeaderLen()
++		fileDataOffset := uefi.Align(alignedOffset+hl, alignBase)
++		newOffset := fileDataOffset - hl
++		if gap := newOffset - alignedOffset; gap >= 8 && gap < uefi.FileHeaderMinLength {
++			fileDataOffset = uefi.Align(fileDataOffset+1, alignBase)
++			newOffset = fileDataOffset - hl
++		}
++		insertOffset = newOffset
++	}
++	return alignedOffset, insertOffset
++}
++
++func fvLayoutEnd(f *uefi.FirmwareVolume) uint64 {
++	fileOffset := f.DataOffset
++	for _, file := range f.Files {
++		_, insertOffset := fileLayoutOffset(file, fileOffset)
++		fileOffset = insertOffset + uint64(len(file.Buf()))
++	}
++	return fileOffset
++}
++
++func shrinkPadFiles(f *uefi.FirmwareVolume, need uint64) uint64 {
++	var removed uint64
++	for i := len(f.Files) - 1; i >= 0 && need > 0; i-- {
++		file := f.Files[i]
++		if file.Header.Type != uefi.FVFileTypePad {
++			continue
++		}
++		size := uint64(len(file.Buf()))
++		if size <= uefi.FileHeaderMinLength {
++			continue
++		}
++		shrink := uefi.Align8(need)
++		if max := size - uefi.FileHeaderMinLength; shrink > max {
++			shrink = max
++		}
++		pfile, err := uefi.CreatePadFile(size - shrink)
++		if err != nil {
++			break
++		}
++		f.Files[i] = pfile
++		removed += shrink
++		if shrink >= need {
++			need = 0
++		} else {
++			need -= shrink
++		}
++	}
++	return removed
++}
++
++func allocSectionsBuf(sections []*uefi.Section) []byte {
++	total := 0
++	for _, s := range sections {
++		total += len(s.Buf()) + 8
++	}
++	return make([]byte, 0, total)
++}
++
++func allocEncapBuf(encap []*uefi.TypedFirmware) []byte {
++	total := 0
++	for _, es := range encap {
++		total += len(es.Value.Buf()) + 8
++	}
++	return make([]byte, 0, total)
++}
++
++func reusableOriginalStream(s *uefi.Section, ts *uefi.SectionGUIDDefined, compressor compression.Compressor, secData []byte) ([]byte, bool) {
++	buf := s.Buf()
++	if int(ts.DataOffset) >= len(buf) {
++		return nil, false
++	}
++	orig := buf[ts.DataOffset:]
++	if decoded, src := s.DecodedCache(); decoded != nil && len(src) == len(orig) && &src[0] == &orig[0] {
++		return orig, bytes.Equal(decoded, secData)
++	}
++	decoded, err := compressor.Decode(orig)
++	if err != nil {
++		return nil, false
++	}
++	return orig, bytes.Equal(decoded, secData)
++}
+

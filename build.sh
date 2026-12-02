@@ -11,7 +11,7 @@ git -C fiano init
 git -C fiano checkout "$FIANO_COMMIT" 2>/dev/null || git -C fiano fetch --depth 1 https://github.com/linuxboot/fiano "$FIANO_COMMIT"
 git -C fiano reset --hard "$FIANO_COMMIT"
 git -C fiano clean -fd
-git -C fiano apply ../0001-fiano_sigpatcher_v5.patch ../0002-fiano-wasm-perf.patch
+git -C fiano apply ../minimal_fiano_patcher.patch
 
 wget -qO lzma_wasm.iife.js "https://unpkg.com/lzma-wasm@${LZMA_WASM_VERSION}/dist/iife/index.js"
 [ "$(sha256sum < lzma_wasm.iife.js)" = "$LZMA_EXPECTED_HASH  -" ] # we cant trust randoms on unpkg to not get compromised
@@ -22,4 +22,4 @@ GOOS=js GOARCH=wasm go build -C wasm \
 
 cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" .
 
-ls -l utk.wasm wasm_exec.js lzma_wasm.iife.js worker-lzma-glue.js worker.js
+ls -l utk.wasm wasm_exec.js lzma_wasm.iife.js worker.js
